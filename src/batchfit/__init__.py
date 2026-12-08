@@ -5,13 +5,29 @@
 
 from __future__ import annotations
 
+import math
 import struct
 
 N_ACTIONS = 6
 _D = 2
-_SIDE_CAP = 24
+_SIDE_CAP = 19
 _MAGIC = b"SC11"
 _RANGE = struct.Struct("<" + "d" * (2 * _D))
+_BITS = 3  # 每个格子 3 bit，足够容纳 6 种配置编号
+_HEAD = 6 + 16 * _D  # 魔数+维度信息 + 特征范围
+_SIZE_MAX = 176
+_H_CELLS = 2.5  # 高斯核带宽（以格宽为单位），用于抗标注噪声的平滑投票
+
+
+def _packed_len(cells):
+    return (cells * _BITS + 7) // 8
+
+
+def _max_side():
+    side = 2
+    while _HEAD + _packed_len((side + 1) ** _D) <= _SIZE_MAX:
+        side += 1
+    return min(side, _SIDE_CAP)
 
 
 def _plan(count):
@@ -21,8 +37,9 @@ def _plan(count):
     side = int(round(target ** (1.0 / _D)))
     if side < 2:
         side = 2
-    if side > _SIDE_CAP:
-        side = _SIDE_CAP
+    cap = _max_side()
+    if side > cap:
+        side = cap
     return side
 
 
@@ -57,32 +74,41 @@ def fit(samples):
         high = [1.0] * _D
     side = _plan(len(rows))
     cells = side ** _D
-    tally = {}
     overall = {}
-    for feats, action in rows:
-        key = 0
-        for j in range(_D):
-            key = key * side + _cell(feats[j], low[j], high[j], side)
-        bucket = tally.setdefault(key, {})
-        bucket[action] = bucket.get(action, 0) + 1
+    for _, action in rows:
         overall[action] = overall.get(action, 0) + 1
     default = 0
     if overall:
         default = min(overall.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+    # 把样本投到以格宽为单位的归一化坐标系，再对每个格心做高斯核加权投票：
+    # 攒批样本里混有噪声标注，硬多数派在稀疏格子上会被带偏，
+    # 核平滑用邻近样本一起表决，流量形态再偏也能稳住边界。
+    span = [max(high[j] - low[j], 1e-9) for j in range(_D)]
+    pts = [
+        (tuple(((feats[j] - low[j]) / span[j]) * side for j in range(_D)), action)
+        for feats, action in rows
+    ]
+    h = _H_CELLS
+    cutoff = 3.0 * h
     table = [default] * cells
-    for key in sorted(tally):
-        bucket = tally[key]
-        table[key] = min(bucket.items(), key=lambda kv: (-kv[1], kv[0]))[0]
-    filled = sorted(tally)
-    if filled:
-        spots = {key: _coords(key, side) for key in filled}
-        for key in range(cells):
-            if key in tally:
+    for key in range(cells):
+        center = [c + 0.5 for c in _coords(key, side)]
+        acc = {}
+        for pos, action in pts:
+            skip = False
+            dist2 = 0.0
+            for j in range(_D):
+                d = pos[j] - center[j]
+                if d > cutoff or d < -cutoff:
+                    skip = True
+                    break
+                dist2 += d * d
+            if skip:
                 continue
-            mine = _coords(key, side)
-            table[key] = table[
-                min(filled, key=lambda other: (sum(abs(mine[j] - spots[other][j]) for j in range(_D)), other))
-            ]
+            weight = math.exp(-0.5 * dist2 / (h * h))
+            acc[action] = acc.get(action, 0.0) + weight
+        if acc:
+            table[key] = min(acc.items(), key=lambda kv: (-kv[1], kv[0]))[0]
     return {"low": low, "high": high, "side": side, "table": table, "default": default}
 
 
@@ -104,12 +130,23 @@ def score(model, queries):
 def serialize(model):
     head = _MAGIC + bytes([_D, model["side"]])
     body = _RANGE.pack(*(list(model["low"]) + list(model["high"])))
-    return head + body + bytes(model["table"])
+    table = model["table"]
+    packed = bytearray(_packed_len(len(table)))
+    bitpos = 0
+    for value in table:
+        v = int(value) & ((1 << _BITS) - 1)
+        idx = bitpos >> 3
+        off = bitpos & 7
+        packed[idx] |= (v << off) & 0xFF
+        if off + _BITS > 8:
+            packed[idx + 1] |= v >> (8 - off)
+        bitpos += _BITS
+    return head + body + bytes(packed)
 
 
 def deserialize(data):
     data = bytes(data)
-    if len(data) < 6 + 16 * _D or data[:4] != _MAGIC:
+    if len(data) < _HEAD or data[:4] != _MAGIC:
         raise ValueError("bad model bytes")
     dims = data[4]
     side = data[5]
@@ -118,13 +155,24 @@ def deserialize(data):
     cells = side ** _D
     start = 6
     end = start + 16 * _D
-    if len(data) != end + cells:
+    if len(data) != end + _packed_len(cells):
         raise ValueError("bad length")
     values = _RANGE.unpack(data[start:end])
+    packed = data[end:]
+    table = []
+    mask = (1 << _BITS) - 1
+    for i in range(cells):
+        bitpos = i * _BITS
+        idx = bitpos >> 3
+        off = bitpos & 7
+        v = packed[idx] >> off
+        if off + _BITS > 8:
+            v |= packed[idx + 1] << (8 - off)
+        table.append(v & mask)
     return {
         "low": list(values[:_D]),
         "high": list(values[_D:]),
         "side": side,
-        "table": list(data[end:]),
+        "table": table,
         "default": 0,
     }
